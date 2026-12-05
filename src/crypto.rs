@@ -1,9 +1,10 @@
-//! Native file hashing and checksum verification for INFERNEX.
+//! Native cryptography, encoding, and file-integrity primitives for INFERNEX.
 //!
-//! This module deliberately provides hashing only. Authenticated encryption is
-//! being designed separately and will not be implemented with homemade crypto.
-//! File contents are read in fixed-size chunks, so memory use is independent of
-//! the size of the input file.
+//! The module provides SHA-256/SHA-512 hashing, HMAC authentication, HKDF key
+//! derivation, strict text encodings, and explicit-path integrity manifests.
+//! File hashing is streamed in fixed-size chunks. Authenticated encryption,
+//! password hashing, and operating-system random generation require separately
+//! reviewed cryptographic dependencies and are not implemented here.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
@@ -1573,4 +1574,644 @@ mod tests {
         assert!(verify_hmac_sha256(b"", b"message", &tag));
     }
 
+}
+
+/// Maximum output length permitted by RFC 5869 for HKDF-SHA-256 (255 * 32).
+pub const HKDF_SHA256_MAX_OUTPUT_LEN: usize = 255 * 32;
+
+/// Errors returned by HKDF-SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HkdfError {
+    /// RFC 5869 limits HKDF output to 255 hash-length blocks.
+    OutputTooLong { algorithm: &'static str, requested: usize, maximum: usize },
+}
+
+impl fmt::Display for HkdfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutputTooLong { algorithm, requested, maximum } => write!(
+                f,
+                "HKDF-{algorithm} output too long: requested {requested} bytes, maximum is {maximum}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HkdfError {}
+
+/// Derive key material with HKDF-SHA-256 (RFC 5869).
+///
+/// `input_key_material` is the input keying material. `salt` may be omitted;
+/// when omitted, HKDF uses a hash-length string of zero bytes as specified by
+/// RFC 5869. `info` binds the derived key to its intended application and
+/// should be distinct for different purposes. `output_len` is bounded by the
+/// RFC maximum of 255 SHA-256 blocks (8160 bytes).
+///
+/// This function derives bytes only; it does not generate entropy. Callers
+/// must supply high-quality input keying material and must not treat a
+/// password as suitable input without first applying a reviewed password KDF.
+pub fn hkdf_sha256(
+    input_key_material: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, HkdfError> {
+    const HASH_LEN: usize = 32;
+
+    if output_len > HKDF_SHA256_MAX_OUTPUT_LEN {
+        return Err(HkdfError::OutputTooLong {
+            algorithm: "SHA-256",
+            requested: output_len,
+            maximum: HKDF_SHA256_MAX_OUTPUT_LEN,
+        });
+    }
+
+    if output_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Extract: PRK = HMAC-SHA-256(salt, IKM).
+    let default_salt = [0u8; HASH_LEN];
+    let salt = salt.unwrap_or(&default_salt);
+    let mut extract = <Hmac<Sha256> as Mac>::new_from_slice(salt)
+        .expect("HMAC accepts keys of any length");
+    extract.update(input_key_material);
+    let pseudorandom_key = extract.finalize().into_bytes();
+
+    // Expand: T(i) = HMAC(PRK, T(i-1) || info || i).
+    let block_count = (output_len + HASH_LEN - 1) / HASH_LEN;
+    let mut output = Vec::with_capacity(output_len);
+    let mut previous_block = Vec::with_capacity(HASH_LEN);
+
+    for block_index in 1..=block_count {
+        let mut expand = <Hmac<Sha256> as Mac>::new_from_slice(&pseudorandom_key)
+            .expect("HMAC accepts keys of any length");
+        if !previous_block.is_empty() {
+            expand.update(&previous_block);
+        }
+        expand.update(info);
+        expand.update(&[block_index as u8]);
+
+        previous_block = expand.finalize().into_bytes().to_vec();
+        let remaining = output_len - output.len();
+        output.extend_from_slice(&previous_block[..remaining.min(HASH_LEN)]);
+    }
+
+    Ok(output)
+}
+
+/// Compute an HMAC-SHA-512 authentication tag.
+///
+/// HMAC accepts keys of any length, including an empty key. Callers are
+/// responsible for generating and storing keys securely.
+pub fn hmac_sha512(key: &[u8], message: &[u8]) -> [u8; 64] {
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(message);
+    let tag = mac.finalize().into_bytes();
+    let mut output = [0u8; 64];
+    output.copy_from_slice(&tag);
+    output
+}
+
+/// Verify an HMAC-SHA-512 tag using the crate's constant-time verification.
+///
+/// Tags with any length other than 64 bytes are rejected.
+pub fn verify_hmac_sha512(key: &[u8], message: &[u8], expected: &[u8]) -> bool {
+    if expected.len() != 64 {
+        return false;
+    }
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(message);
+    mac.verify_slice(expected).is_ok()
+}
+
+/// Maximum output length permitted by RFC 5869 for HKDF-SHA-512 (255 * 64).
+pub const HKDF_SHA512_MAX_OUTPUT_LEN: usize = 255 * 64;
+
+/// Derive key material with HKDF-SHA-512 (RFC 5869).
+///
+/// The input, salt, and info semantics match [`hkdf_sha256`]. When salt is
+/// omitted, a 64-byte zero string is used. Output is limited to 255 SHA-512
+/// blocks (16320 bytes), as required by RFC 5869.
+pub fn hkdf_sha512(
+    input_key_material: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, HkdfError> {
+    const HASH_LEN: usize = 64;
+
+    if output_len > HKDF_SHA512_MAX_OUTPUT_LEN {
+        return Err(HkdfError::OutputTooLong {
+            algorithm: "SHA-512",
+            requested: output_len,
+            maximum: HKDF_SHA512_MAX_OUTPUT_LEN,
+        });
+    }
+    if output_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let default_salt = [0u8; HASH_LEN];
+    let salt = salt.unwrap_or(&default_salt);
+    let mut extract = <Hmac<Sha512> as Mac>::new_from_slice(salt)
+        .expect("HMAC accepts keys of any length");
+    extract.update(input_key_material);
+    let pseudorandom_key = extract.finalize().into_bytes();
+
+    let block_count = (output_len + HASH_LEN - 1) / HASH_LEN;
+    let mut output = Vec::with_capacity(output_len);
+    let mut previous_block = Vec::with_capacity(HASH_LEN);
+
+    for block_index in 1..=block_count {
+        let mut expand = <Hmac<Sha512> as Mac>::new_from_slice(&pseudorandom_key)
+            .expect("HMAC accepts keys of any length");
+        if !previous_block.is_empty() {
+            expand.update(&previous_block);
+        }
+        expand.update(info);
+        expand.update(&[block_index as u8]);
+        previous_block = expand.finalize().into_bytes().to_vec();
+
+        let remaining = output_len - output.len();
+        output.extend_from_slice(&previous_block[..remaining.min(HASH_LEN)]);
+    }
+
+    Ok(output)
+}
+
+/// Compute HMAC-SHA-256 over a stream without buffering the full input.
+///
+/// Reads in HASH_BUFFER_SIZE chunks and retries interrupted reads. The caller
+/// controls the reader and its lifetime; this function never seeks or closes it.
+pub fn hmac_reader_sha256<R: Read>(key: &[u8], reader: &mut R) -> Result<[u8; 32], CryptoError> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    let mut buffer = [0u8; HASH_BUFFER_SIZE];
+
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => mac.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CryptoError::ReaderIo(error)),
+        }
+    }
+
+    let tag = mac.finalize().into_bytes();
+    let mut output = [0u8; 32];
+    output.copy_from_slice(&tag);
+    Ok(output)
+}
+
+/// Verify HMAC-SHA-256 over a stream using constant-time tag verification.
+pub fn verify_hmac_reader_sha256<R: Read>(
+    key: &[u8],
+    reader: &mut R,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    if expected.len() != 32 {
+        return Ok(false);
+    }
+
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    let mut buffer = [0u8; HASH_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => mac.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CryptoError::ReaderIo(error)),
+        }
+    }
+    Ok(mac.verify_slice(expected).is_ok())
+}
+
+/// Compute HMAC-SHA-256 for a file using bounded-memory streaming.
+pub fn hmac_file_sha256<P: AsRef<Path>>(key: &[u8], path: P) -> Result<[u8; 32], CryptoError> {
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|source| CryptoError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    hmac_reader_sha256(key, &mut file).map_err(|source| match source {
+        CryptoError::ReaderIo(source) => CryptoError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
+}
+
+/// Verify a file's HMAC-SHA-256 using bounded-memory streaming.
+pub fn verify_hmac_file_sha256<P: AsRef<Path>>(
+    key: &[u8],
+    path: P,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    if expected.len() != 32 {
+        return Ok(false);
+    }
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|source| CryptoError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    verify_hmac_reader_sha256(key, &mut file, expected).map_err(|source| match source {
+        CryptoError::ReaderIo(source) => CryptoError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
+}
+
+/// Compute HMAC-SHA-512 over a stream without buffering the full input.
+pub fn hmac_reader_sha512<R: Read>(key: &[u8], reader: &mut R) -> Result<[u8; 64], CryptoError> {
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    let mut buffer = [0u8; HASH_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => mac.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CryptoError::ReaderIo(error)),
+        }
+    }
+    let tag = mac.finalize().into_bytes();
+    let mut output = [0u8; 64];
+    output.copy_from_slice(&tag);
+    Ok(output)
+}
+
+/// Verify HMAC-SHA-512 over a stream using constant-time tag verification.
+pub fn verify_hmac_reader_sha512<R: Read>(
+    key: &[u8],
+    reader: &mut R,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    if expected.len() != 64 {
+        return Ok(false);
+    }
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    let mut buffer = [0u8; HASH_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => mac.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CryptoError::ReaderIo(error)),
+        }
+    }
+    Ok(mac.verify_slice(expected).is_ok())
+}
+
+/// Compute HMAC-SHA-512 for a file using bounded-memory streaming.
+pub fn hmac_file_sha512<P: AsRef<Path>>(key: &[u8], path: P) -> Result<[u8; 64], CryptoError> {
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|source| CryptoError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    hmac_reader_sha512(key, &mut file).map_err(|source| match source {
+        CryptoError::ReaderIo(source) => CryptoError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
+}
+
+/// Verify a file's HMAC-SHA-512 using bounded-memory streaming.
+pub fn verify_hmac_file_sha512<P: AsRef<Path>>(
+    key: &[u8],
+    path: P,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    if expected.len() != 64 {
+        return Ok(false);
+    }
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|source| CryptoError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    verify_hmac_reader_sha512(key, &mut file, expected).map_err(|source| match source {
+        CryptoError::ReaderIo(source) => CryptoError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
+}
+
+
+
+#[cfg(test)]
+mod crypto_extension_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn hkdf_sha256_matches_rfc5869_test_case_one() {
+        let ikm = [0x0b; 22];
+        let salt = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let info = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        let expected = "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865";
+
+        let derived = hkdf_sha256(&ikm, Some(&salt), &info, 42).unwrap();
+        assert_eq!(encode_hex(&derived), expected);
+    }
+
+    #[test]
+    fn hkdf_sha256_enforces_rfc_output_limit_and_accepts_zero_length() {
+        assert_eq!(hkdf_sha256(b"ikm", None, b"", 0).unwrap(), Vec::<u8>::new());
+        assert!(matches!(
+            hkdf_sha256(b"ikm", None, b"", HKDF_SHA256_MAX_OUTPUT_LEN + 1),
+            Err(HkdfError::OutputTooLong {
+                algorithm: "SHA-256",
+                requested,
+                maximum: HKDF_SHA256_MAX_OUTPUT_LEN,
+            }) if requested == HKDF_SHA256_MAX_OUTPUT_LEN + 1
+        ));
+    }
+
+    #[test]
+    fn hkdf_sha512_enforces_rfc_output_limit_and_accepts_zero_length() {
+        assert_eq!(hkdf_sha512(b"ikm", None, b"", 0).unwrap(), Vec::<u8>::new());
+        assert!(matches!(
+            hkdf_sha512(b"ikm", None, b"", HKDF_SHA512_MAX_OUTPUT_LEN + 1),
+            Err(HkdfError::OutputTooLong {
+                algorithm: "SHA-512",
+                requested,
+                maximum: HKDF_SHA512_MAX_OUTPUT_LEN,
+            }) if requested == HKDF_SHA512_MAX_OUTPUT_LEN + 1
+        ));
+    }
+
+    #[test]
+    fn hmac_sha512_matches_rfc4231_test_case_one() {
+        let tag = hmac_sha512(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            encode_hex(&tag),
+            "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde \
+             daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+                .replace(' ', "")
+        );
+        assert!(verify_hmac_sha512(&[0x0b; 20], b"Hi There", &tag));
+        assert!(!verify_hmac_sha512(&[0x0b; 20], b"Hi there", &tag));
+    }
+
+    #[test]
+    fn streaming_hmac_matches_slice_hmac_for_both_algorithms() {
+        let message = vec![0x5a; HASH_BUFFER_SIZE * 3 + 17];
+        let key = b"streaming test key";
+
+        let mut sha256_reader = Cursor::new(message.as_slice());
+        let sha256_stream = hmac_reader_sha256(key, &mut sha256_reader).unwrap();
+        assert_eq!(sha256_stream.as_slice(), hmac_sha256(key, &message));
+
+        let mut sha512_reader = Cursor::new(message.as_slice());
+        let sha512_stream = hmac_reader_sha512(key, &mut sha512_reader).unwrap();
+        assert_eq!(sha512_stream.as_slice(), hmac_sha512(key, &message));
+    }
+
+    #[test]
+    fn streaming_hmac_verification_rejects_tampering_and_wrong_tag_sizes() {
+        let message = b"streamed authenticated content";
+        let key = b"stream key";
+        let tag256 = hmac_sha256(key, message);
+        let tag512 = hmac_sha512(key, message);
+
+        assert!(verify_hmac_reader_sha256(
+            key,
+            &mut Cursor::new(message),
+            &tag256
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha256(
+            key,
+            &mut Cursor::new(b"tampered content"),
+            &tag256
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha256(
+            key,
+            &mut Cursor::new(message),
+            &[0u8; 31]
+        ).unwrap());
+
+        assert!(verify_hmac_reader_sha512(
+            key,
+            &mut Cursor::new(message),
+            &tag512
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha512(
+            key,
+            &mut Cursor::new(b"tampered content"),
+            &tag512
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha512(
+            key,
+            &mut Cursor::new(message),
+            &[0u8; 63]
+        ).unwrap());
+    }
+}
+
+
+/// One authenticated file-integrity record.
+///
+/// The tag is an HMAC over the file contents. Verification requires the same
+/// secret key used to create the record; the key is never stored in the
+/// manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacFileRecord {
+    pub path: PathBuf,
+    pub tag: String,
+}
+
+/// An in-memory HMAC manifest using one digest algorithm for every entry.
+///
+/// This type intentionally does not serialize keys or prescribe a persistence
+/// format. Store the key separately and protect it as a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacManifest {
+    pub algorithm: HashAlgorithm,
+    pub entries: Vec<HmacFileRecord>,
+}
+
+/// Result of verifying one authenticated manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacManifestCheck {
+    pub path: PathBuf,
+    pub expected_tag: String,
+    pub matches: bool,
+}
+
+/// Aggregate verification result for an HMAC manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacManifestVerificationReport {
+    pub checks: Vec<HmacManifestCheck>,
+    pub total: usize,
+    pub matched: usize,
+    pub mismatched: usize,
+}
+
+/// Create an authenticated manifest for explicit caller-supplied file paths.
+///
+/// The caller must supply a high-entropy secret key and protect it separately
+/// from the manifest. No directory traversal or implicit file discovery is
+/// performed. SHA-256 and SHA-512 tags are stored as lowercase hexadecimal.
+pub fn create_hmac_manifest<P: AsRef<Path>>(
+    paths: &[P],
+    key: &[u8],
+    algorithm: HashAlgorithm,
+) -> Result<HmacManifest, CryptoError> {
+    let mut entries = Vec::with_capacity(paths.len());
+
+    for path in paths {
+        let path = path.as_ref();
+        let tag = match algorithm {
+            HashAlgorithm::Sha256 => encode_hex(&hmac_file_sha256(key, path)?),
+            HashAlgorithm::Sha512 => encode_hex(&hmac_file_sha512(key, path)?),
+        };
+        entries.push(HmacFileRecord {
+            path: path.to_path_buf(),
+            tag,
+        });
+    }
+
+    Ok(HmacManifest { algorithm, entries })
+}
+
+/// Verify every entry in an authenticated manifest.
+///
+/// Tags are validated before opening their corresponding files. The HMAC
+/// implementation performs constant-time tag comparison. A malformed tag or
+/// file I/O error aborts the operation instead of returning a partial report.
+pub fn verify_hmac_manifest_report(
+    manifest: &HmacManifest,
+    key: &[u8],
+) -> Result<HmacManifestVerificationReport, CryptoError> {
+    let mut checks = Vec::with_capacity(manifest.entries.len());
+
+    for entry in &manifest.entries {
+        validate_digest(manifest.algorithm, &entry.tag)?;
+        let expected = decode_hex(&entry.tag)?;
+        let matches = match manifest.algorithm {
+            HashAlgorithm::Sha256 => {
+                verify_hmac_file_sha256(key, &entry.path, &expected)?
+            }
+            HashAlgorithm::Sha512 => {
+                verify_hmac_file_sha512(key, &entry.path, &expected)?
+            }
+        };
+
+        checks.push(HmacManifestCheck {
+            path: entry.path.clone(),
+            expected_tag: entry.tag.clone(),
+            matches,
+        });
+    }
+
+    let total = checks.len();
+    let matched = checks.iter().filter(|check| check.matches).count();
+    let mismatched = total - matched;
+
+    Ok(HmacManifestVerificationReport {
+        checks,
+        total,
+        matched,
+        mismatched,
+    })
+}
+
+
+/// Compute HMAC using the selected supported digest and return raw tag bytes.
+///
+/// This dispatch helper is useful when the algorithm is selected at runtime.
+/// Use the fixed-algorithm helpers when a fixed-size return type is preferable.
+pub fn hmac_bytes(key: &[u8], message: &[u8], algorithm: HashAlgorithm) -> Vec<u8> {
+    match algorithm {
+        HashAlgorithm::Sha256 => hmac_sha256(key, message).to_vec(),
+        HashAlgorithm::Sha512 => hmac_sha512(key, message).to_vec(),
+    }
+}
+
+/// Verify a runtime-selected HMAC using constant-time tag verification.
+///
+/// A tag with the wrong length is rejected without being compared.
+pub fn verify_hmac_bytes(
+    key: &[u8],
+    message: &[u8],
+    algorithm: HashAlgorithm,
+    expected: &[u8],
+) -> bool {
+    match algorithm {
+        HashAlgorithm::Sha256 => verify_hmac_sha256(key, message, expected),
+        HashAlgorithm::Sha512 => verify_hmac_sha512(key, message, expected),
+    }
+}
+
+/// Compute HMAC for a reader using the selected digest, with bounded memory.
+pub fn hmac_reader<R: Read>(
+    key: &[u8],
+    reader: &mut R,
+    algorithm: HashAlgorithm,
+) -> Result<Vec<u8>, CryptoError> {
+    match algorithm {
+        HashAlgorithm::Sha256 => hmac_reader_sha256(key, reader).map(|tag| tag.to_vec()),
+        HashAlgorithm::Sha512 => hmac_reader_sha512(key, reader).map(|tag| tag.to_vec()),
+    }
+}
+
+/// Verify a reader's HMAC using the selected digest and constant-time comparison.
+pub fn verify_hmac_reader<R: Read>(
+    key: &[u8],
+    reader: &mut R,
+    algorithm: HashAlgorithm,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    match algorithm {
+        HashAlgorithm::Sha256 => verify_hmac_reader_sha256(key, reader, expected),
+        HashAlgorithm::Sha512 => verify_hmac_reader_sha512(key, reader, expected),
+    }
+}
+
+/// Compute a lowercase-hex HMAC for a file using bounded-memory streaming.
+pub fn hmac_file<P: AsRef<Path>>(
+    key: &[u8],
+    path: P,
+    algorithm: HashAlgorithm,
+) -> Result<String, CryptoError> {
+    let tag = match algorithm {
+        HashAlgorithm::Sha256 => hmac_file_sha256(key, path)?.to_vec(),
+        HashAlgorithm::Sha512 => hmac_file_sha512(key, path)?.to_vec(),
+    };
+    Ok(encode_hex(&tag))
+}
+
+/// Verify a file's lowercase-hex HMAC using the selected digest.
+///
+/// Invalid tags are rejected before the file is opened. A valid but incorrect
+/// tag returns Ok(false); file access failures retain the path in the error.
+pub fn verify_hmac_file<P: AsRef<Path>>(
+    key: &[u8],
+    path: P,
+    algorithm: HashAlgorithm,
+    expected_hex: &str,
+) -> Result<bool, CryptoError> {
+    validate_digest(algorithm, expected_hex)?;
+    let expected = decode_hex(expected_hex)?;
+    match algorithm {
+        HashAlgorithm::Sha256 => verify_hmac_file_sha256(key, path, &expected),
+        HashAlgorithm::Sha512 => verify_hmac_file_sha512(key, path, &expected),
+    }
 }
