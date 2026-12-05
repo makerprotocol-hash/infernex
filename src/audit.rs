@@ -4,7 +4,6 @@
 //! create findings only when they have concrete evidence, then attach source
 //! references and remediation guidance. It performs no network or filesystem IO.
 
-use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
