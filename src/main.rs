@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode};
 use std::net::ToSocketAddrs;
 use std::time::Duration;
 
+mod audit;
 mod crypto;
 mod net;
 mod scope;
@@ -52,6 +53,7 @@ fn dispatch_with_aliases(args: &[String], depth: usize) -> ExitCode {
         "roadmap" => roadmap_command(&args[1..]),
         "config" => config_command(&args[1..]),
         "hash" => hash_command(&args[1..]),
+        "audit" => audit_command(&args[1..]),
         "net" => net_command(&args[1..]),
         "scope" => scope_command(&args[1..]),
         "theme" => theme_command(&args[1..]),
@@ -200,6 +202,7 @@ fn help() {
     println!("  net udp <ip> <port>            Bounded UDP request/response diagnostic");
     println!("  scope add|remove <target>      Manage authorized targets");
     println!("  scope list|check <target>      Inspect authorization scope");
+    println!("  audit template <target> <file> Create a blank Markdown audit report (no overwrite)");
     println!("  hash <sha256|sha512> <file>    Calculate a file digest");
     println!("  hash verify <algorithm> ...   Verify a file digest");
     println!("  engines [check|info <name>]  Inspect optional compatibility integrations");
@@ -560,6 +563,42 @@ fn cidr_command(value: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+fn audit_command(args: &[String]) -> ExitCode {
+    match args {
+        [action, target, output] if action == "template" => {
+            let report = match audit::AuditReport::new("INFERNEX Security Audit", target.as_str()) {
+                Ok(report) => report,
+                Err(error) => {
+                    eprintln!("Cannot create audit report: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(output) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    eprintln!("Refusing to overwrite existing report: {output}");
+                    return ExitCode::from(1);
+                }
+                Err(error) => {
+                    eprintln!("Cannot create report '{output}': {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            if let Err(error) = file.write_all(report.to_markdown().as_bytes()) {
+                eprintln!("Could not write report '{output}': {error}");
+                return ExitCode::from(1);
+            }
+            println!("Created empty audit report for {target}: {output}");
+            println!("No assessment was performed; add evidence-backed findings before sharing the report.");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("Usage: nex audit template <target> <output.md>");
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn hash_command(args: &[String]) -> ExitCode {
     let algorithm = |name: &str| match name {
         "sha256" => Some(crypto::HashAlgorithm::Sha256),
@@ -885,7 +924,7 @@ fn valid_alias_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 32 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 fn is_builtin_command(name: &str) -> bool {
-    matches!(name, "help" | "version" | "doctor" | "roadmap" | "hash" | "net" | "theme" | "engines" | "install" | "update" | "alias" | "config" | "scope" | "exit" | "quit") || ENGINES.iter().any(|engine| engine.name == name)
+    matches!(name, "help" | "version" | "doctor" | "roadmap" | "audit" | "hash" | "net" | "theme" | "engines" | "install" | "update" | "alias" | "config" | "scope" | "exit" | "quit") || ENGINES.iter().any(|engine| engine.name == name)
 }
 fn remove_config_value(path: &std::path::Path, key: &str) -> io::Result<()> {
     let existing = fs::read_to_string(path).unwrap_or_default();
