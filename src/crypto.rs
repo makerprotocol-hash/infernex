@@ -2132,3 +2132,86 @@ pub fn verify_hmac_manifest_report(
         mismatched,
     })
 }
+
+
+/// Compute HMAC using the selected supported digest and return raw tag bytes.
+///
+/// This dispatch helper is useful when the algorithm is selected at runtime.
+/// Use the fixed-algorithm helpers when a fixed-size return type is preferable.
+pub fn hmac_bytes(key: &[u8], message: &[u8], algorithm: HashAlgorithm) -> Vec<u8> {
+    match algorithm {
+        HashAlgorithm::Sha256 => hmac_sha256(key, message).to_vec(),
+        HashAlgorithm::Sha512 => hmac_sha512(key, message).to_vec(),
+    }
+}
+
+/// Verify a runtime-selected HMAC using constant-time tag verification.
+///
+/// A tag with the wrong length is rejected without being compared.
+pub fn verify_hmac_bytes(
+    key: &[u8],
+    message: &[u8],
+    algorithm: HashAlgorithm,
+    expected: &[u8],
+) -> bool {
+    match algorithm {
+        HashAlgorithm::Sha256 => verify_hmac_sha256(key, message, expected),
+        HashAlgorithm::Sha512 => verify_hmac_sha512(key, message, expected),
+    }
+}
+
+/// Compute HMAC for a reader using the selected digest, with bounded memory.
+pub fn hmac_reader<R: Read>(
+    key: &[u8],
+    reader: &mut R,
+    algorithm: HashAlgorithm,
+) -> Result<Vec<u8>, CryptoError> {
+    match algorithm {
+        HashAlgorithm::Sha256 => hmac_reader_sha256(key, reader).map(|tag| tag.to_vec()),
+        HashAlgorithm::Sha512 => hmac_reader_sha512(key, reader).map(|tag| tag.to_vec()),
+    }
+}
+
+/// Verify a reader's HMAC using the selected digest and constant-time comparison.
+pub fn verify_hmac_reader<R: Read>(
+    key: &[u8],
+    reader: &mut R,
+    algorithm: HashAlgorithm,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    match algorithm {
+        HashAlgorithm::Sha256 => verify_hmac_reader_sha256(key, reader, expected),
+        HashAlgorithm::Sha512 => verify_hmac_reader_sha512(key, reader, expected),
+    }
+}
+
+/// Compute a lowercase-hex HMAC for a file using bounded-memory streaming.
+pub fn hmac_file<P: AsRef<Path>>(
+    key: &[u8],
+    path: P,
+    algorithm: HashAlgorithm,
+) -> Result<String, CryptoError> {
+    let tag = match algorithm {
+        HashAlgorithm::Sha256 => hmac_file_sha256(key, path)?.to_vec(),
+        HashAlgorithm::Sha512 => hmac_file_sha512(key, path)?.to_vec(),
+    };
+    Ok(encode_hex(&tag))
+}
+
+/// Verify a file's lowercase-hex HMAC using the selected digest.
+///
+/// Invalid tags are rejected before the file is opened. A valid but incorrect
+/// tag returns Ok(false); file access failures retain the path in the error.
+pub fn verify_hmac_file<P: AsRef<Path>>(
+    key: &[u8],
+    path: P,
+    algorithm: HashAlgorithm,
+    expected_hex: &str,
+) -> Result<bool, CryptoError> {
+    validate_digest(algorithm, expected_hex)?;
+    let expected = decode_hex(expected_hex)?;
+    match algorithm {
+        HashAlgorithm::Sha256 => verify_hmac_file_sha256(key, path, &expected),
+        HashAlgorithm::Sha512 => verify_hmac_file_sha512(key, path, &expected),
+    }
+}
