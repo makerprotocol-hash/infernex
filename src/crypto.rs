@@ -1583,15 +1583,15 @@ pub const HKDF_SHA256_MAX_OUTPUT_LEN: usize = 255 * 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HkdfError {
     /// RFC 5869 limits HKDF output to 255 hash-length blocks.
-    OutputTooLong { requested: usize, maximum: usize },
+    OutputTooLong { algorithm: &'static str, requested: usize, maximum: usize },
 }
 
 impl fmt::Display for HkdfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OutputTooLong { requested, maximum } => write!(
+            Self::OutputTooLong { algorithm, requested, maximum } => write!(
                 f,
-                "HKDF-SHA-256 output too long: requested {requested} bytes, maximum is {maximum}"
+                "HKDF-{algorithm} output too long: requested {requested} bytes, maximum is {maximum}"
             ),
         }
     }
@@ -1620,6 +1620,7 @@ pub fn hkdf_sha256(
 
     if output_len > HKDF_SHA256_MAX_OUTPUT_LEN {
         return Err(HkdfError::OutputTooLong {
+            algorithm: "SHA-256",
             requested: output_len,
             maximum: HKDF_SHA256_MAX_OUTPUT_LEN,
         });
@@ -1704,6 +1705,7 @@ pub fn hkdf_sha512(
 
     if output_len > HKDF_SHA512_MAX_OUTPUT_LEN {
         return Err(HkdfError::OutputTooLong {
+            algorithm: "SHA-512",
             requested: output_len,
             maximum: HKDF_SHA512_MAX_OUTPUT_LEN,
         });
