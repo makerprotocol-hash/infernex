@@ -1658,3 +1658,30 @@ pub fn hkdf_sha256(
     Ok(output)
 }
 
+/// Compute an HMAC-SHA-512 authentication tag.
+///
+/// HMAC accepts keys of any length, including an empty key. Callers are
+/// responsible for generating and storing keys securely.
+pub fn hmac_sha512(key: &[u8], message: &[u8]) -> [u8; 64] {
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(message);
+    let tag = mac.finalize().into_bytes();
+    let mut output = [0u8; 64];
+    output.copy_from_slice(&tag);
+    output
+}
+
+/// Verify an HMAC-SHA-512 tag using the crate's constant-time verification.
+///
+/// Tags with any length other than 64 bytes are rejected.
+pub fn verify_hmac_sha512(key: &[u8], message: &[u8], expected: &[u8]) -> bool {
+    if expected.len() != 64 {
+        return false;
+    }
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    mac.update(message);
+    mac.verify_slice(expected).is_ok()
+}
+
