@@ -2024,3 +2024,111 @@ mod crypto_extension_tests {
         ).unwrap());
     }
 }
+
+
+/// One authenticated file-integrity record.
+///
+/// The tag is an HMAC over the file contents. Verification requires the same
+/// secret key used to create the record; the key is never stored in the
+/// manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacFileRecord {
+    pub path: PathBuf,
+    pub tag: String,
+}
+
+/// An in-memory HMAC manifest using one digest algorithm for every entry.
+///
+/// This type intentionally does not serialize keys or prescribe a persistence
+/// format. Store the key separately and protect it as a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacManifest {
+    pub algorithm: HashAlgorithm,
+    pub entries: Vec<HmacFileRecord>,
+}
+
+/// Result of verifying one authenticated manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacManifestCheck {
+    pub path: PathBuf,
+    pub expected_tag: String,
+    pub matches: bool,
+}
+
+/// Aggregate verification result for an HMAC manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HmacManifestVerificationReport {
+    pub checks: Vec<HmacManifestCheck>,
+    pub total: usize,
+    pub matched: usize,
+    pub mismatched: usize,
+}
+
+/// Create an authenticated manifest for explicit caller-supplied file paths.
+///
+/// The caller must supply a high-entropy secret key and protect it separately
+/// from the manifest. No directory traversal or implicit file discovery is
+/// performed. SHA-256 and SHA-512 tags are stored as lowercase hexadecimal.
+pub fn create_hmac_manifest<P: AsRef<Path>>(
+    paths: &[P],
+    key: &[u8],
+    algorithm: HashAlgorithm,
+) -> Result<HmacManifest, CryptoError> {
+    let mut entries = Vec::with_capacity(paths.len());
+
+    for path in paths {
+        let path = path.as_ref();
+        let tag = match algorithm {
+            HashAlgorithm::Sha256 => encode_hex(&hmac_file_sha256(key, path)?),
+            HashAlgorithm::Sha512 => encode_hex(&hmac_file_sha512(key, path)?),
+        };
+        entries.push(HmacFileRecord {
+            path: path.to_path_buf(),
+            tag,
+        });
+    }
+
+    Ok(HmacManifest { algorithm, entries })
+}
+
+/// Verify every entry in an authenticated manifest.
+///
+/// Tags are validated before opening their corresponding files. The HMAC
+/// implementation performs constant-time tag comparison. A malformed tag or
+/// file I/O error aborts the operation instead of returning a partial report.
+pub fn verify_hmac_manifest_report(
+    manifest: &HmacManifest,
+    key: &[u8],
+) -> Result<HmacManifestVerificationReport, CryptoError> {
+    let mut checks = Vec::with_capacity(manifest.entries.len());
+
+    for entry in &manifest.entries {
+        validate_digest(manifest.algorithm, &entry.tag)?;
+        let expected = decode_hex(&entry.tag)?;
+        let matches = match manifest.algorithm {
+            HashAlgorithm::Sha256 => {
+                verify_hmac_file_sha256(key, &entry.path, &expected)?
+            }
+            HashAlgorithm::Sha512 => {
+                verify_hmac_file_sha512(key, &entry.path, &expected)?
+            }
+        };
+
+        checks.push(HmacManifestCheck {
+            path: entry.path.clone(),
+            expected_tag: entry.tag.clone(),
+            matches,
+        });
+    }
+
+    let total = checks.len();
+    let matched = checks.iter().filter(|check| check.matches).count();
+    let mismatched = total - matched;
+
+    Ok(HmacManifestVerificationReport {
+        checks,
+        total,
+        matched,
+        mismatched,
+    })
+}
