@@ -1685,3 +1685,57 @@ pub fn verify_hmac_sha512(key: &[u8], message: &[u8], expected: &[u8]) -> bool {
     mac.verify_slice(expected).is_ok()
 }
 
+/// Maximum output length permitted by RFC 5869 for HKDF-SHA-512 (255 * 64).
+pub const HKDF_SHA512_MAX_OUTPUT_LEN: usize = 255 * 64;
+
+/// Derive key material with HKDF-SHA-512 (RFC 5869).
+///
+/// The input, salt, and info semantics match [`hkdf_sha256`]. When salt is
+/// omitted, a 64-byte zero string is used. Output is limited to 255 SHA-512
+/// blocks (16320 bytes), as required by RFC 5869.
+pub fn hkdf_sha512(
+    input_key_material: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, HkdfError> {
+    const HASH_LEN: usize = 64;
+
+    if output_len > HKDF_SHA512_MAX_OUTPUT_LEN {
+        return Err(HkdfError::OutputTooLong {
+            requested: output_len,
+            maximum: HKDF_SHA512_MAX_OUTPUT_LEN,
+        });
+    }
+    if output_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let default_salt = [0u8; HASH_LEN];
+    let salt = salt.unwrap_or(&default_salt);
+    let mut extract = <Hmac<Sha512> as Mac>::new_from_slice(salt)
+        .expect("HMAC accepts keys of any length");
+    extract.update(input_key_material);
+    let pseudorandom_key = extract.finalize().into_bytes();
+
+    let block_count = (output_len + HASH_LEN - 1) / HASH_LEN;
+    let mut output = Vec::with_capacity(output_len);
+    let mut previous_block = Vec::with_capacity(HASH_LEN);
+
+    for block_index in 1..=block_count {
+        let mut expand = <Hmac<Sha512> as Mac>::new_from_slice(&pseudorandom_key)
+            .expect("HMAC accepts keys of any length");
+        if !previous_block.is_empty() {
+            expand.update(&previous_block);
+        }
+        expand.update(info);
+        expand.update(&[block_index as u8]);
+        previous_block = expand.finalize().into_bytes().to_vec();
+
+        let remaining = output_len - output.len();
+        output.extend_from_slice(&previous_block[..remaining.min(HASH_LEN)]);
+    }
+
+    Ok(output)
+}
+
