@@ -1574,3 +1574,87 @@ mod tests {
     }
 
 }
+
+/// Maximum output length permitted by RFC 5869 for HKDF-SHA-256 (255 * 32).
+pub const HKDF_SHA256_MAX_OUTPUT_LEN: usize = 255 * 32;
+
+/// Errors returned by HKDF-SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HkdfError {
+    /// RFC 5869 limits HKDF output to 255 hash-length blocks.
+    OutputTooLong { requested: usize, maximum: usize },
+}
+
+impl fmt::Display for HkdfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutputTooLong { requested, maximum } => write!(
+                f,
+                "HKDF-SHA-256 output too long: requested {requested} bytes, maximum is {maximum}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HkdfError {}
+
+/// Derive key material with HKDF-SHA-256 (RFC 5869).
+///
+/// `input_key_material` is the input keying material. `salt` may be omitted;
+/// when omitted, HKDF uses a hash-length string of zero bytes as specified by
+/// RFC 5869. `info` binds the derived key to its intended application and
+/// should be distinct for different purposes. `output_len` is bounded by the
+/// RFC maximum of 255 SHA-256 blocks (8160 bytes).
+///
+/// This function derives bytes only; it does not generate entropy. Callers
+/// must supply high-quality input keying material and must not treat a
+/// password as suitable input without first applying a reviewed password KDF.
+pub fn hkdf_sha256(
+    input_key_material: &[u8],
+    salt: Option<&[u8]>,
+    info: &[u8],
+    output_len: usize,
+) -> Result<Vec<u8>, HkdfError> {
+    const HASH_LEN: usize = 32;
+
+    if output_len > HKDF_SHA256_MAX_OUTPUT_LEN {
+        return Err(HkdfError::OutputTooLong {
+            requested: output_len,
+            maximum: HKDF_SHA256_MAX_OUTPUT_LEN,
+        });
+    }
+
+    if output_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Extract: PRK = HMAC-SHA-256(salt, IKM).
+    let default_salt = [0u8; HASH_LEN];
+    let salt = salt.unwrap_or(&default_salt);
+    let mut extract = <Hmac<Sha256> as Mac>::new_from_slice(salt)
+        .expect("HMAC accepts keys of any length");
+    extract.update(input_key_material);
+    let pseudorandom_key = extract.finalize().into_bytes();
+
+    // Expand: T(i) = HMAC(PRK, T(i-1) || info || i).
+    let block_count = (output_len + HASH_LEN - 1) / HASH_LEN;
+    let mut output = Vec::with_capacity(output_len);
+    let mut previous_block = Vec::with_capacity(HASH_LEN);
+
+    for block_index in 1..=block_count {
+        let mut expand = <Hmac<Sha256> as Mac>::new_from_slice(&pseudorandom_key)
+            .expect("HMAC accepts keys of any length");
+        if !previous_block.is_empty() {
+            expand.update(&previous_block);
+        }
+        expand.update(info);
+        expand.update(&[block_index as u8]);
+
+        previous_block = expand.finalize().into_bytes().to_vec();
+        let remaining = output_len - output.len();
+        output.extend_from_slice(&previous_block[..remaining.min(HASH_LEN)]);
+    }
+
+    Ok(output)
+}
+
