@@ -1,9 +1,10 @@
-//! Native file hashing and checksum verification for INFERNEX.
+//! Native cryptography, encoding, and file-integrity primitives for INFERNEX.
 //!
-//! This module deliberately provides hashing only. Authenticated encryption is
-//! being designed separately and will not be implemented with homemade crypto.
-//! File contents are read in fixed-size chunks, so memory use is independent of
-//! the size of the input file.
+//! The module provides SHA-256/SHA-512 hashing, HMAC authentication, HKDF key
+//! derivation, strict text encodings, and explicit-path integrity manifests.
+//! File hashing is streamed in fixed-size chunks. Authenticated encryption,
+//! password hashing, and operating-system random generation require separately
+//! reviewed cryptographic dependencies and are not implemented here.
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
