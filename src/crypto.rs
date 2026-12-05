@@ -1740,3 +1740,90 @@ pub fn hkdf_sha512(
     Ok(output)
 }
 
+/// Compute HMAC-SHA-256 over a stream without buffering the full input.
+///
+/// Reads in HASH_BUFFER_SIZE chunks and retries interrupted reads. The caller
+/// controls the reader and its lifetime; this function never seeks or closes it.
+pub fn hmac_reader_sha256<R: Read>(key: &[u8], reader: &mut R) -> Result<[u8; 32], CryptoError> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    let mut buffer = [0u8; HASH_BUFFER_SIZE];
+
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => mac.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CryptoError::ReaderIo(error)),
+        }
+    }
+
+    let tag = mac.finalize().into_bytes();
+    let mut output = [0u8; 32];
+    output.copy_from_slice(&tag);
+    Ok(output)
+}
+
+/// Verify HMAC-SHA-256 over a stream using constant-time tag verification.
+pub fn verify_hmac_reader_sha256<R: Read>(
+    key: &[u8],
+    reader: &mut R,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    if expected.len() != 32 {
+        return Ok(false);
+    }
+
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+        .expect("HMAC accepts keys of any length");
+    let mut buffer = [0u8; HASH_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => mac.update(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(CryptoError::ReaderIo(error)),
+        }
+    }
+    Ok(mac.verify_slice(expected).is_ok())
+}
+
+/// Compute HMAC-SHA-256 for a file using bounded-memory streaming.
+pub fn hmac_file_sha256<P: AsRef<Path>>(key: &[u8], path: P) -> Result<[u8; 32], CryptoError> {
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|source| CryptoError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    hmac_reader_sha256(key, &mut file).map_err(|source| match source {
+        CryptoError::ReaderIo(source) => CryptoError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
+}
+
+/// Verify a file's HMAC-SHA-256 using bounded-memory streaming.
+pub fn verify_hmac_file_sha256<P: AsRef<Path>>(
+    key: &[u8],
+    path: P,
+    expected: &[u8],
+) -> Result<bool, CryptoError> {
+    if expected.len() != 32 {
+        return Ok(false);
+    }
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|source| CryptoError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    verify_hmac_reader_sha256(key, &mut file, expected).map_err(|source| match source {
+        CryptoError::ReaderIo(source) => CryptoError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+        other => other,
+    })
+}
+
