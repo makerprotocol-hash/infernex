@@ -1910,3 +1910,117 @@ pub fn verify_hmac_file_sha512<P: AsRef<Path>>(
     })
 }
 
+
+
+#[cfg(test)]
+mod crypto_extension_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn hkdf_sha256_matches_rfc5869_test_case_one() {
+        let ikm = [0x0b; 22];
+        let salt = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let info = [0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9];
+        let expected = "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865";
+
+        let derived = hkdf_sha256(&ikm, Some(&salt), &info, 42).unwrap();
+        assert_eq!(encode_hex(&derived), expected);
+    }
+
+    #[test]
+    fn hkdf_sha256_enforces_rfc_output_limit_and_accepts_zero_length() {
+        assert_eq!(hkdf_sha256(b"ikm", None, b"", 0).unwrap(), Vec::<u8>::new());
+        assert!(matches!(
+            hkdf_sha256(b"ikm", None, b"", HKDF_SHA256_MAX_OUTPUT_LEN + 1),
+            Err(HkdfError::OutputTooLong {
+                algorithm: "SHA-256",
+                requested,
+                maximum: HKDF_SHA256_MAX_OUTPUT_LEN,
+            }) if requested == HKDF_SHA256_MAX_OUTPUT_LEN + 1
+        ));
+    }
+
+    #[test]
+    fn hkdf_sha512_enforces_rfc_output_limit_and_accepts_zero_length() {
+        assert_eq!(hkdf_sha512(b"ikm", None, b"", 0).unwrap(), Vec::<u8>::new());
+        assert!(matches!(
+            hkdf_sha512(b"ikm", None, b"", HKDF_SHA512_MAX_OUTPUT_LEN + 1),
+            Err(HkdfError::OutputTooLong {
+                algorithm: "SHA-512",
+                requested,
+                maximum: HKDF_SHA512_MAX_OUTPUT_LEN,
+            }) if requested == HKDF_SHA512_MAX_OUTPUT_LEN + 1
+        ));
+    }
+
+    #[test]
+    fn hmac_sha512_matches_rfc4231_test_case_one() {
+        let tag = hmac_sha512(&[0x0b; 20], b"Hi There");
+        assert_eq!(
+            encode_hex(&tag),
+            "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde \
+             daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+                .replace(' ', "")
+        );
+        assert!(verify_hmac_sha512(&[0x0b; 20], b"Hi There", &tag));
+        assert!(!verify_hmac_sha512(&[0x0b; 20], b"Hi there", &tag));
+    }
+
+    #[test]
+    fn streaming_hmac_matches_slice_hmac_for_both_algorithms() {
+        let message = vec![0x5a; HASH_BUFFER_SIZE * 3 + 17];
+        let key = b"streaming test key";
+
+        let mut sha256_reader = Cursor::new(message.as_slice());
+        let sha256_stream = hmac_reader_sha256(key, &mut sha256_reader).unwrap();
+        assert_eq!(sha256_stream.as_slice(), hmac_sha256(key, &message));
+
+        let mut sha512_reader = Cursor::new(message.as_slice());
+        let sha512_stream = hmac_reader_sha512(key, &mut sha512_reader).unwrap();
+        assert_eq!(sha512_stream.as_slice(), hmac_sha512(key, &message));
+    }
+
+    #[test]
+    fn streaming_hmac_verification_rejects_tampering_and_wrong_tag_sizes() {
+        let message = b"streamed authenticated content";
+        let key = b"stream key";
+        let tag256 = hmac_sha256(key, message);
+        let tag512 = hmac_sha512(key, message);
+
+        assert!(verify_hmac_reader_sha256(
+            key,
+            &mut Cursor::new(message),
+            &tag256
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha256(
+            key,
+            &mut Cursor::new(b"tampered content"),
+            &tag256
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha256(
+            key,
+            &mut Cursor::new(message),
+            &[0u8; 31]
+        ).unwrap());
+
+        assert!(verify_hmac_reader_sha512(
+            key,
+            &mut Cursor::new(message),
+            &tag512
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha512(
+            key,
+            &mut Cursor::new(b"tampered content"),
+            &tag512
+        ).unwrap());
+        assert!(!verify_hmac_reader_sha512(
+            key,
+            &mut Cursor::new(message),
+            &[0u8; 63]
+        ).unwrap());
+    }
+}
